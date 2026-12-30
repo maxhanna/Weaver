@@ -1,104 +1,197 @@
-using System.Diagnostics;
-using System.Text;
-using System.Linq;
-using System.Text.RegularExpressions;
 using System.Collections.Concurrent;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Weaver.Services;
 
+/// <summary>
+/// Owns the two terminal execution surfaces:
+///   • <see cref="Interactive"/> — the user's persistent shell (profile enabled),
+///   • <see cref="Agent"/> — hermetic per-command processes for automation.
+///
+/// They deliberately share no process, stdin, buffer, cwd, or environment. The only shared
+/// state is the UI transcript (so the terminal panel can show agent activity) and the
+/// command-approval policy.
+/// </summary>
 public class TerminalService : IDisposable
 {
-    private Process? _process;
-    private readonly StringBuilder _buffer = new();
-    private readonly object _lock = new();
     private readonly ConfigFileService _configFile;
     private readonly ConcurrentDictionary<string, PendingTerminalApproval> _pendingApprovals = new();
-    private string _shellName = "";
+    private readonly TerminalSession _interactive = new();
+    private readonly AgentTerminalSession _agent;
+    private readonly object _transcriptLock = new();
+    private readonly StringBuilder _transcript = new();
+    private readonly object _agentTranscriptLock = new();
+    private readonly StringBuilder _agentTranscript = new();
+    private static readonly AsyncLocal<string?> _currentRunKey = new();
+    private static readonly AsyncLocal<string?> _currentCardId = new();
 
     public TerminalService(ConfigFileService configFile)
     {
         _configFile = configFile;
+        _agent = new AgentTerminalSession(RequireApprovalAsync);
+        _interactive.OutputReceived += AppendTranscript;
+        _agent.OutputReceived += AppendTranscript;
+        _agent.OutputReceived += AppendAgentTranscript;
     }
 
-    public bool IsRunning => _process != null && !_process.HasExited;
+    /// <summary>The user's persistent shell. Agent code must not use this.</summary>
+    public TerminalSession Interactive => _interactive;
 
-    /// <summary>The active shell's base name ("powershell", "pwsh", "cmd", "bash", …) —
-    /// used to build shell-native env injection for deterministic command recovery
-    /// (e.g. the EADDRINUSE free-port re-run prepends `$env:PORT=N; ` for PowerShell).</summary>
-    public string ShellName => _shellName;
+    /// <summary>Hermetic per-command execution for agent automation.</summary>
+    public AgentTerminalSession Agent => _agent;
 
-    public void Start(string? shell = null, string args = "/K")
+    /// <summary>Environment overrides applied to agent child processes (null removes).</summary>
+    public IDictionary<string, string?> AgentEnvironment => _agent.EnvironmentOverrides;
+
+    public string AgentShellName => _agent.ShellName;
+    public string AgentLastOutput => _agent.LastOutput;
+
+    /// <summary>Run/card that owns agent commands started in the current async flow.</summary>
+    public static string? CurrentRunKey
     {
-        if (IsRunning) return;
-        shell ??= OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/bash";
-        if (OperatingSystem.IsWindows() && args == "/K") args = "-NoExit";
-        // "/K" is a cmd.exe flag ("keep the window open"). Non-Windows shells need
-        // nothing: bash/pwsh on Unix read stdin interactively with no arguments, and
-        // passing "/K" to /bin/bash makes it exit immediately with
-        // "/bin/bash: /K: No such file or directory" — killing every later command.
-        if (!OperatingSystem.IsWindows() && args == "/K") args = "";
-        _shellName = Path.GetFileNameWithoutExtension(shell).ToLowerInvariant();
-        var psi = new ProcessStartInfo
-        {
-            FileName = shell,
-            Arguments = args,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        _process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        _process.OutputDataReceived += (_, e) => Append(e.Data);
-        _process.ErrorDataReceived += (_, e) => Append(e.Data);
-        _process.Exited += (_, _) => Append($"[Terminal exited with code {_process.ExitCode}]");
-        _process.Start();
-        _process.BeginOutputReadLine();
-        _process.BeginErrorReadLine();
+        get => _currentRunKey.Value;
+        private set => _currentRunKey.Value = value;
     }
 
-    public async Task SendCommandAsync(string command, string? workingDirectory = null)
+    public static string? CurrentCardId
     {
-        if (!IsRunning) Start();
-        await RequireApprovalAsync(command, workingDirectory);
-        await WriteStdinAsync(command, workingDirectory);
+        get => _currentCardId.Value;
+        private set => _currentCardId.Value = value;
+    }
+
+    /// <summary>All agent command output from this session (bounded), for repair/diagnostics.</summary>
+    public string AgentTranscript
+    {
+        get { lock (_agentTranscriptLock) return _agentTranscript.ToString(); }
+    }
+
+    /// <summary>Currently running background agent processes (typically dev servers).</summary>
+    public IReadOnlyList<AgentCommandHandle> AgentBackgroundProcesses => _agent.BackgroundHandles;
+
+    /// <summary>
+    /// Mark the start of an agent run. A new run for the same card supersedes the previous
+    /// run's background processes (its dev servers), so repeated runs don't accumulate.
+    /// </summary>
+    public void BeginRun(string runKey, string? cardId)
+    {
+        CurrentRunKey = runKey;
+        CurrentCardId = cardId;
+        if (!string.IsNullOrWhiteSpace(cardId))
+            _agent.KillBackgroundForCard(cardId);
     }
 
     /// <summary>
-    /// Write text directly to stdin without approval checks. Used for completion markers, etc.
+    /// Mark the end of an agent run. Failed/cancelled runs kill their background processes;
+    /// anonymous runs (no card to own them) are always cleaned up. A successful card run
+    /// leaves its server running until the next run for that card or an explicit stop.
     /// </summary>
-    public async Task WriteStdinAsync(string text)
+    public void EndRun(string runKey, bool success)
     {
-        if (!IsRunning) return;
-        if (_process?.StandardInput != null)
+        var cardId = CurrentCardId;
+        if (!success || string.IsNullOrWhiteSpace(cardId))
+            _agent.KillBackgroundForRun(runKey);
+        if (string.Equals(CurrentRunKey, runKey, StringComparison.Ordinal))
         {
-            await _process.StandardInput.WriteLineAsync(text);
-            await _process.StandardInput.FlushAsync();
+            CurrentRunKey = null;
+            CurrentCardId = null;
         }
     }
 
-    private async Task WriteStdinAsync(string command, string? workingDirectory)
+    /// <summary>Stop background processes owned by a card (card stop/archive/delete).</summary>
+    public void KillAgentBackgroundForCard(string cardId) => _agent.KillBackgroundForCard(cardId);
+
+    // ── Interactive-terminal compatibility surface (TerminalController + tests) ──
+
+    public bool IsRunning => _interactive.IsRunning;
+
+    /// <summary>The active interactive shell's base name ("powershell", "pwsh", "bash", …).</summary>
+    public string ShellName => _interactive.ShellName;
+
+    public void Start(string? shell = null, string args = "/K", bool loadProfile = false) =>
+        _interactive.Start(shell, args, loadProfile);
+
+    /// <summary>Start the interactive shell for automation-style use (no profile).</summary>
+    public void StartForAutomation() => _interactive.Start(loadProfile: false);
+
+    /// <summary>Start the interactive terminal WITH the user's profile.</summary>
+    public void StartInteractive() => _interactive.Start(loadProfile: true);
+
+    public async Task SendCommandAsync(string command, string? workingDirectory = null)
     {
-        if (!string.IsNullOrWhiteSpace(workingDirectory))
+        if (!_interactive.IsRunning) _interactive.Start(loadProfile: false);
+        await RequireApprovalAsync(command, workingDirectory);
+        await _interactive.WriteCommandLineAsync(command, workingDirectory);
+    }
+
+    /// <summary>Write text directly to the interactive shell's stdin (no approval).</summary>
+    public Task WriteStdinAsync(string text) => _interactive.WriteStdinAsync(text);
+
+    public string ReadAll() => _interactive.ReadAll();
+    public string ReadLastLines(int lines = 200) => _interactive.ReadLastLines(lines);
+
+    // ── Agent command surface ──
+
+    /// <summary>Run one agent command in a hermetic child process. The command line is
+    /// teed to the UI transcript; output streams to the transcript as it arrives.</summary>
+    public async Task<AgentCommandResult> RunAgentCommandAsync(
+        string command,
+        string? workingDirectory,
+        CancellationToken ct,
+        TimeSpan? timeout = null)
+    {
+        AppendTranscript($"> {command}");
+        return await _agent.RunAsync(
+            command, workingDirectory, ct, timeout, CurrentRunKey ?? "", CurrentCardId);
+    }
+
+    /// <summary>Start an agent command and return its live handle (interactive/build flows).</summary>
+    public async Task<AgentCommandHandle> StartAgentCommandAsync(
+        string command,
+        string? workingDirectory,
+        CancellationToken ct)
+    {
+        AppendTranscript($"> {command}");
+        return await _agent.StartAsync(
+            command, workingDirectory, ct, CurrentRunKey ?? "", CurrentCardId);
+    }
+
+    public Task WriteToAgentBackgroundAsync(string text) => _agent.WriteToLastBackgroundAsync(text);
+
+    // ── UI transcript (interactive + agent output, chronological) ──
+
+    public string ReadTranscriptLastLines(int lines = 200)
+    {
+        lock (_transcriptLock)
         {
-            var dir = Path.GetFullPath(workingDirectory);
-            command = _shellName switch
-            {
-                "cmd" or "cmd.exe" => $"cd /d \"{dir}\" & {command}",
-                "powershell" or "pwsh" => $"Set-Location -LiteralPath \"{dir}\"; {command}",
-                _ => $"cd \"{dir}\" && {command}"
-            };
-        }
-        if (_process?.StandardInput != null)
-        {
-            var translated = command;
-            // cmd.exe uses & as command separator, not ; — translate for CMD only
-            if (_shellName == "cmd" || _shellName == "cmd.exe")
-                translated = Regex.Replace(translated, @";\s*", " & ");
-            await _process.StandardInput.WriteLineAsync(translated);
-            await _process.StandardInput.FlushAsync();
+            var text = _transcript.ToString();
+            var split = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            var take = Math.Min(lines, split.Length);
+            return string.Join(Environment.NewLine, split.Skip(Math.Max(0, split.Length - take)));
         }
     }
+
+    private void AppendTranscript(string data)
+    {
+        if (string.IsNullOrEmpty(data)) return;
+        lock (_transcriptLock)
+        {
+            _transcript.AppendLine(data);
+            if (_transcript.Length > 200000) _transcript.Remove(0, _transcript.Length - 100000);
+        }
+    }
+
+    private void AppendAgentTranscript(string data)
+    {
+        if (string.IsNullOrEmpty(data)) return;
+        lock (_agentTranscriptLock)
+        {
+            _agentTranscript.AppendLine(data);
+            if (_agentTranscript.Length > 200000) _agentTranscript.Remove(0, _agentTranscript.Length - 100000);
+        }
+    }
+
+    // ── Approval policy (shared by interactive and agent commands) ──
 
     public IReadOnlyList<PendingTerminalApprovalDto> GetPendingApprovals()
     {
@@ -163,7 +256,6 @@ public class TerminalService : IDisposable
         }
         await _configFile.WriteConfigAsync(cfg);
 
-
         if (mode.Equals("approveAll", StringComparison.OrdinalIgnoreCase))
             return;
 
@@ -183,7 +275,7 @@ public class TerminalService : IDisposable
             CreatedUtc = DateTime.UtcNow
         };
         _pendingApprovals[pending.Id] = pending;
-        Append($"[Weaver approval required] {command}");
+        _interactive.AppendLine($"[Weaver approval required] {command}");
 
         var approved = await pending.Decision.Task;
         if (!approved)
@@ -202,43 +294,10 @@ public class TerminalService : IDisposable
         return Path.GetFileNameWithoutExtension(root).ToLowerInvariant();
     }
 
-    private void Append(string? data)
-    {
-        if (string.IsNullOrEmpty(data)) return;
-        lock (_lock)
-        {
-            _buffer.AppendLine(data);
-            if (_buffer.Length > 200000) _buffer.Remove(0, _buffer.Length - 100000);
-        }
-    }
-
-    public string ReadAll()
-    {
-        lock (_lock) return _buffer.ToString();
-    }
-
-    public string ReadLastLines(int lines = 200)
-    {
-        lock (_lock)
-        {
-            var text = _buffer.ToString();
-            var split = text.Split(new[] { '\r', '\n' }, System.StringSplitOptions.RemoveEmptyEntries);
-            var take = Math.Min(lines, split.Length);
-            return string.Join(System.Environment.NewLine, split.Skip(Math.Max(0, split.Length - take)));
-        }
-    }
-
     public void Dispose()
     {
-        try
-        {
-            if (_process != null && !_process.HasExited)
-            {
-                _process.Kill();
-            }
-            _process?.Dispose();
-        }
-        catch { }
+        _interactive.Dispose();
+        _agent.Dispose();
     }
 
     private class PendingTerminalApproval

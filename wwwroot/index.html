@@ -1781,6 +1781,15 @@
                   <input type="checkbox" ng-model="vm.prByDefault" />
                   PR enabled by default
                 </label>
+                <label style="display:flex;align-items:center;gap:8px;"
+                  title="Verifier mode for new runs. Legacy: deterministic issues force incomplete, but the LLM verifier and repair loop still run. Strict: a deterministic finding ends the run immediately, skipping the LLM verifier round and the 3x replan repair loop. Relaxed: deterministic findings are recorded but never block. A card's verifier setting overrides this default.">
+                  Verifier default
+                  <select ng-model="vm.defaultStrictVerifierMode" ng-change="vm.saveSettings(true)">
+                    <option value="legacy">Legacy</option>
+                    <option value="strict">Strict</option>
+                    <option value="relaxed">Relaxed</option>
+                  </select>
+                </label>
                 <label style="display:flex;align-items:center;gap:8px;">
                   <input type="checkbox" ng-model="vm.autoQueue" />
                   Auto-queue: process next Todo card when one completes

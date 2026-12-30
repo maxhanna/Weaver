@@ -916,8 +916,9 @@ public class WebTaskInterleavedPipelineIntegrationTests : IDisposable
         var setupTermField = typeof(AgentController).GetField("_terminal", BindingFlags.NonPublic | BindingFlags.Instance);
         if (setupTermField?.GetValue(controller) is TerminalService setupTerminal)
         {
-            setupTerminal.Start();
-            await setupTerminal.WriteStdinAsync("Remove-Item Env:PORT -Force -ErrorAction SilentlyContinue");
+            // Agent commands run in hermetic child processes, not the interactive shell;
+            // remove PORT from the child environment so the server defaults to 8765.
+            setupTerminal.AgentEnvironment["PORT"] = null;
         }
 
         // Hold port 8765 so the server's default port is genuinely taken. Bind EXACTLY like
@@ -1003,8 +1004,9 @@ public class WebTaskInterleavedPipelineIntegrationTests : IDisposable
         var setupTermField = typeof(AgentController).GetField("_terminal", BindingFlags.NonPublic | BindingFlags.Instance);
         if (setupTermField?.GetValue(controller) is TerminalService setupTerminal)
         {
-            setupTerminal.Start();
-            await setupTerminal.WriteStdinAsync("Remove-Item Env:PORT -Force -ErrorAction SilentlyContinue");
+            // Agent commands run in hermetic child processes, not the interactive shell;
+            // remove PORT from the child environment so the server defaults to 8765.
+            setupTerminal.AgentEnvironment["PORT"] = null;
         }
 
         // Hold port 8765 EXACTLY like node binds (IPv6-any dual-mode) so the post-patch
@@ -1911,7 +1913,7 @@ public class WebTaskInterleavedPipelineIntegrationTests : IDisposable
             /*attachedFiles*/ new List<string>(),
             /*skipContextReview*/ false, /*steeringContext*/ null, /*skipQualityCheck*/ false,
             /*existingPlan*/ existingPlan, /*completedStepIndices*/ completedStepIndices, /*cardId*/ cardId,
-            /*createTests*/ false, /*buildCommands*/ null, /*webResults*/ webResults
+            /*createTests*/ false, /*buildCommands*/ null, /*strictVerifier*/ null, /*webResults*/ webResults
         })!;
         var result = await task;
         return result;
@@ -1959,7 +1961,6 @@ public class WebTaskInterleavedPipelineIntegrationTests : IDisposable
         // Skip the real TCP/HTTP connectivity probe (the run must not depend on the host
         // network): cache the "reachable" verdict directly.
         SetStaticField("_nextConnectivityCheck", DateTime.UtcNow.AddMinutes(5));
-        SetField(controller, "_lastConnectionCheckResult", true);
         return controller;
     }
 

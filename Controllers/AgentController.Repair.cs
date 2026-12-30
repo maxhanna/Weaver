@@ -29,7 +29,7 @@ partial class AgentController
         string projectRoot, bool emitSse, CancellationToken ct,
         string originalPrompt, string? steeringContext, string? buildCommands)
     {
-        var buildOutput = _terminal.ReadAll();
+        var buildOutput = _terminal.AgentTranscript;
         var resultSteps = new List<object>();
         await RunRepairPlan(projectRoot, emitSse, ct, originalPrompt, buildOutput, resultSteps, steeringContext);
         var cmds = !string.IsNullOrWhiteSpace(buildCommands) ? ParseBuildCommands(buildCommands) : new List<string>();

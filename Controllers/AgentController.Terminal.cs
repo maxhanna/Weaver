@@ -60,16 +60,11 @@ partial class AgentController
     {
         async Task<string> RunOnce()
         {
-            var beforeLen = _terminal.ReadAll().Length;
-            await _terminal.SendCommandAsync(command, projectRoot);
-            var marker = "__DONE_" + Guid.NewGuid().ToString("N") + "__";
-            await _terminal.WriteStdinAsync("echo '" + marker + "'");
-            var timeout2 = DateTime.UtcNow.AddMinutes(waitMinutes);
-            while (!ct.IsCancellationRequested && DateTime.UtcNow < timeout2)
-            { await Task.Delay(500); if (_terminal.ReadAll().Contains(marker)) break; }
-            var fullOut = _terminal.ReadAll();
-            var freshOut = beforeLen < fullOut.Length ? fullOut[beforeLen..] : "";
-            return string.Join("\n", (freshOut ?? "").Split('\n').Where(l => !l.Contains("__DONE_")));
+            // Each command runs in its own hermetic process, so completion is the process
+            // exit (or a backgrounded server), not a marker echoed through a shared shell.
+            var result = await _terminal.RunAgentCommandAsync(
+                command, projectRoot, ct, TimeSpan.FromMinutes(waitMinutes));
+            return result.Output;
         }
 
         var fresh = await RunOnce();
@@ -88,19 +83,10 @@ partial class AgentController
 
     private async Task<string> CaptureTerminalOutputAsync(string command, string projectRoot, CancellationToken ct)
     {
-        _terminal.Start();
-        var beforeLen = _terminal.ReadAll().Length;
-        await _terminal.SendCommandAsync(command, projectRoot);
-        var prevLen = beforeLen; var stableMs = 0;
-        for (var i = 0; i < 40; i++)
-        {
-            await Task.Delay(500, ct);
-            var curLen = _terminal.ReadAll().Length;
-            if (curLen == prevLen) { stableMs += 500; if (stableMs >= 3000) break; }
-            else { stableMs = 0; prevLen = curLen; }
-        }
-        var fullOutput = _terminal.ReadAll();
-        return beforeLen >= 0 && beforeLen < fullOutput.Length ? fullOutput[beforeLen..] : "";
+        // Hermetic per-command execution: no shared-shell output offsets or stabilization
+        // polling — the runner returns when the process exits or a server backgrounds.
+        var result = await _terminal.RunAgentCommandAsync(command, projectRoot, ct);
+        return result.Output;
     }
 
     private async Task ExecuteCommandStep(AgentStep step, string projectRoot, Dictionary<string, object?> result,
@@ -194,7 +180,7 @@ partial class AgentController
         {
             var p = ServerLauncherService.FindFreePort();
             freePort = p;
-            return InjectPortIntoCommand(command, p, busyPort.Value, _terminal.ShellName);
+            return InjectPortIntoCommand(command, p, busyPort.Value, _terminal.AgentShellName);
         }
         var missing = ExtractMissingIdentifier(output);
         if (string.Equals(missing, "PORT", StringComparison.Ordinal) &&
@@ -220,7 +206,7 @@ partial class AgentController
             if (!string.IsNullOrWhiteSpace(scriptDir) &&
                 System.IO.File.Exists(Path.Combine(scriptDir, "package.json")))
             {
-                var shell = _terminal.ShellName.ToLowerInvariant();
+                var shell = _terminal.AgentShellName.ToLowerInvariant();
                 var isPs = shell is "powershell" or "pwsh" or "cmd" or "cmd.exe";
                 var cdPart = isPs
                     ? $"Set-Location -LiteralPath \"{scriptDir}\"; "
@@ -248,7 +234,7 @@ partial class AgentController
             var scriptDir = Path.GetDirectoryName(pyScript);
             if (!string.IsNullOrWhiteSpace(scriptDir))
             {
-                var shell = _terminal.ShellName.ToLowerInvariant();
+                var shell = _terminal.AgentShellName.ToLowerInvariant();
                 var isPs = shell is "powershell" or "pwsh" or "cmd" or "cmd.exe";
                 var cdPart = isPs
                     ? $"Set-Location -LiteralPath \"{scriptDir}\"; "
@@ -616,13 +602,13 @@ partial class AgentController
         string? buildOutput = null;
         if (cmds.Count > 0)
         {
-            _terminal.Start();
+            var outputs = new List<string>();
             foreach (var cmd in cmds)
             {
-                await _terminal.SendCommandAsync(cmd, projectRoot);
-                await Task.Delay(3000);
+                var r = await _terminal.RunAgentCommandAsync(cmd, projectRoot, ct);
+                outputs.Add(r.Output);
             }
-            buildOutput = _terminal.ReadAll();
+            buildOutput = string.Join("\n", outputs);
         }
         var resultSteps = new List<object>();
         await RunRepairPlan(projectRoot, emitSse, ct, prompt, buildOutput ?? "", resultSteps);
@@ -726,7 +712,7 @@ partial class AgentController
                 if (ur != null) { results.Add(new EditResult { Path = filePath, Status = "error", Error = ur }); hasError = true; break; }
                 if (!fileExists && string.IsNullOrEmpty(edit.OldString)) { content = edit.NewString ?? ""; continue; }
                 if (string.IsNullOrEmpty(edit.OldString)) { content += edit.NewString ?? ""; continue; }
-                var (ok, newContent, err, snippet) = TryReplaceSafe(content, edit.OldString, edit.NewString ?? "");
+                var (ok, newContent, err, snippet) = AnchorEditHeuristics.TryReplaceSafe(content, edit.OldString, edit.NewString ?? "");
                 if (!ok)
                 {
                     var fullErr = err;
@@ -752,60 +738,76 @@ partial class AgentController
 Output ONLY valid JSON (no markdown):
 {""decision"": ""done""|""command""|""ask_user"", ""summary"": ""brief"", ""command"": ""cmd if needed"", ""userQuestion"": ""question if needed""}
 done = build OK; command = run this to fix; ask_user = need input";
-        _terminal.Start();
         await EmitLog(emitSse, "info", $"Build check: {buildCmd}", ct: ct);
         var iteration = 0; const int maxIter = 5;
-        while (iteration < maxIter)
+        AgentCommandHandle? handle = null;
+        try
         {
-            iteration++;
-            // The terminal/build executor fails on transient blips too (a stale build daemon
-            // holding obj/bin, a NuGet feed that dropped for a second) — retry those ONCE
-            // before asking the LLM to diagnose what is usually a self-healing hiccup.
-            var fresh = await RunTerminalCommandWithRetryAsync(buildCmd, projectRoot, emitSse, ct);
-            var userPrompt = $"Build command: {buildCmd}\nOutput:\n```\n{fresh}\n```\nIteration: {iteration}/{maxIter}";
-            var (raw, err) = await CallLlmRawText(systemPrompt, userPrompt, emitSse, ct);
-            if (string.IsNullOrWhiteSpace(raw)) { await EmitLog(emitSse, "warn", $"Build check LLM failed: {err}", new { raw }, ct: ct); break; }
-            var decision = ParseBuildCheckResponse(raw);
-            if (decision == null) { await EmitLog(emitSse, "warn", "Could not parse build check response", new { raw, decision }, ct: ct); break; }
-            switch (decision.Decision)
+            while (iteration < maxIter)
             {
-                case "done": await EmitLog(emitSse, "success", $"Build OK: {decision.Summary}", new { raw, decision }, ct: ct); return true;
-                case "command":
-                    if (!string.IsNullOrWhiteSpace(decision.Command))
-                    {
-                        await EmitLog(emitSse, "info", $"Build fix: {decision.Command}", ct: ct);
-                        await _terminal.SendCommandAsync(decision.Command, projectRoot);
-                        await Task.Delay(2000);
-                    }
-                    continue;
-                case "ask_user":
-                    await EmitLog(emitSse, "info", $"Build needs user input: {decision.Summary}", ct: ct);
-                    var userQuestion = !string.IsNullOrWhiteSpace(decision.UserQuestion)
-                        ? decision.UserQuestion
-                        : $"Build needs input: {decision.Summary}\n\nProvide the required input or type 'skip' to skip this build check:";
-                    var answer = await AskUserAsync(userQuestion, new List<QuestionField>
-                    {
-                        new() { Key = "buildResponse", Label = decision.Summary ?? "", Type = "text", DefaultValue = "" }
-                    }, ct, new { raw, decision });
-                    var userResponse = answer.GetValueOrDefault("buildResponse", "").Trim();
-                    if (!string.IsNullOrWhiteSpace(userResponse))
-                    {
-                        if (userResponse.Equals("skip", StringComparison.OrdinalIgnoreCase))
+                iteration++;
+                // Start the build command once and keep its handle: if it stops to ask a
+                // question, the user's answer is written to the SAME process's stdin.
+                handle ??= await _terminal.StartAgentCommandAsync(buildCmd, projectRoot, ct);
+                var fresh = await handle.WaitForOutputAsync(
+                    TimeSpan.FromMilliseconds(iteration == 1 ? 3000 : 1000), ct);
+                var userPrompt = $"Build command: {buildCmd}\nOutput:\n```\n{fresh}\n```\nIteration: {iteration}/{maxIter}";
+                var (raw, err) = await CallLlmRawText(systemPrompt, userPrompt, emitSse, ct);
+                if (string.IsNullOrWhiteSpace(raw)) { await EmitLog(emitSse, "warn", $"Build check LLM failed: {err}", new { raw }, ct: ct); break; }
+                var decision = ParseBuildCheckResponse(raw);
+                if (decision == null) { await EmitLog(emitSse, "warn", "Could not parse build check response", new { raw, decision }, ct: ct); break; }
+                switch (decision.Decision)
+                {
+                    case "done":
+                        await EmitLog(emitSse, "success", $"Build OK: {decision.Summary}", new { raw, decision }, ct: ct);
+                        return true;
+                    case "command":
+                        await handle.DisposeAsync();
+                        handle = null;
+                        if (!string.IsNullOrWhiteSpace(decision.Command))
                         {
-                            await EmitLog(emitSse, "warn", "User skipped build check.", ct: ct);
-                            return true;
+                            await EmitLog(emitSse, "info", $"Build fix: {decision.Command}", ct: ct);
+                            await _terminal.RunAgentCommandAsync(decision.Command, projectRoot, ct);
                         }
-                        await _terminal.WriteStdinAsync(userResponse);
-                        await Task.Delay(1000);
                         continue;
-                    }
-                    return false;
-                default: return false;
+                    case "ask_user":
+                        await EmitLog(emitSse, "info", $"Build needs user input: {decision.Summary}", ct: ct);
+                        var userQuestion = !string.IsNullOrWhiteSpace(decision.UserQuestion)
+                            ? decision.UserQuestion
+                            : $"Build needs input: {decision.Summary}\n\nProvide the required input or type 'skip' to skip this build check:";
+                        var answer = await AskUserAsync(userQuestion, new List<QuestionField>
+                        {
+                            new() { Key = "buildResponse", Label = decision.Summary ?? "", Type = "text", DefaultValue = "" }
+                        }, ct, new { raw, decision });
+                        var userResponse = answer.GetValueOrDefault("buildResponse", "").Trim();
+                        if (!string.IsNullOrWhiteSpace(userResponse))
+                        {
+                            if (userResponse.Equals("skip", StringComparison.OrdinalIgnoreCase))
+                            {
+                                await EmitLog(emitSse, "warn", "User skipped build check.", ct: ct);
+                                return true;
+                            }
+                            if (handle == null || !handle.IsRunning)
+                            {
+                                await EmitLog(emitSse, "warn", "Build command is no longer running; cannot deliver input.", ct: ct);
+                                return false;
+                            }
+                            await handle.WriteAsync(userResponse);
+                            continue;
+                        }
+                        return false;
+                    default: return false;
+                }
             }
+            await EmitLog(emitSse, "warn", $"Build check inconclusive after {maxIter} iterations", ct: ct);
+            return false;
         }
-        await EmitLog(emitSse, "warn", $"Build check inconclusive after {maxIter} iterations", ct: ct);
-        return false;
+        finally
+        {
+            if (handle != null) await handle.DisposeAsync();
+        }
     }
+
     private static BuildCheckDecision? ParseBuildCheckResponse(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;

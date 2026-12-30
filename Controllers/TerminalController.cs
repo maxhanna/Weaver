@@ -17,7 +17,7 @@ public class TerminalController : ControllerBase
     [HttpPost("start")]
     public IActionResult Start()
     {
-        _terminal.Start();
+        _terminal.StartInteractive();
         return Ok(new { running = true });
     }
 
@@ -50,7 +50,7 @@ public class TerminalController : ControllerBase
         if (string.IsNullOrWhiteSpace(req?.command)) return BadRequest("command required");
         try
         {
-            _terminal.Start();
+            _terminal.StartInteractive();
             var beforeLen = _terminal.ReadAll().Length;
             await _terminal.SendCommandAsync(req.command);
             var prevLen = beforeLen;
@@ -111,7 +111,7 @@ public class TerminalController : ControllerBase
         if (string.IsNullOrWhiteSpace(req?.PackageName))
             return BadRequest(new { error = "PackageName is required" });
 
-        _terminal.Start();
+        _terminal.StartInteractive();
 
         var manager = req.Manager;
         if (string.IsNullOrWhiteSpace(manager))
@@ -163,7 +163,9 @@ public class TerminalController : ControllerBase
     [HttpGet("output")]
     public IActionResult Output([FromQuery] int lines = 200)
     {
-        return Ok(new { output = _terminal.ReadLastLines(lines) });
+        // Combined transcript: the interactive shell plus agent command activity, so the
+        // terminal panel shows what the agent runs even though execution is isolated.
+        return Ok(new { output = _terminal.ReadTranscriptLastLines(lines) });
     }
 
     private static string DetectPackageManager(string? projectPath)
@@ -254,7 +256,7 @@ public class TerminalController : ControllerBase
         if (string.IsNullOrWhiteSpace(req?.Host))
             return BadRequest(new { error = "Host is required" });
 
-        _terminal.Start();
+        _terminal.StartInteractive();
         var (success, output, method) = await TestConnectivity(
             req.Host, req.Port, req.Count, req.Timeout, req.ProjectPath);
 
@@ -412,7 +414,7 @@ public class TerminalController : ControllerBase
 
     private async Task<string> RunGitCommand(string command, string? projectPath)
     {
-        _terminal.Start();
+        _terminal.StartInteractive();
         var beforeLen = _terminal.ReadAll().Length;
         await _terminal.SendCommandAsync(command, projectPath);
         var prevLen = beforeLen;

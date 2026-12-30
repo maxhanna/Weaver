@@ -17,6 +17,18 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
     return { todo: [], doing: [], done: [], archived: [], selfImproving: [] };
   }
 
+  // StrictVerifier is tri-state end-to-end: 'inherit' (use the project default),
+  // 'strict' (deterministic findings are terminal) or 'relaxed' (deterministic findings
+  // are recorded but never block). Legacy cards stored a boolean `strictVerifier` where
+  // false meant "inherit" — the old checkbox sent null when unchecked — so map it forward
+  // once here and let the per-card select always have a concrete value.
+  function normalizeStrictVerifierMode(card) {
+    if (!card || typeof card !== 'object') return;
+    var m = card.strictVerifierMode;
+    if (m === 'inherit' || m === 'strict' || m === 'relaxed') return;
+    card.strictVerifierMode = card.strictVerifier === true ? 'strict' : 'inherit';
+  }
+
   var _cardsCache = {};
   var _cardsVersion = 0;
   var _saveCardTextTimer = null;
@@ -316,6 +328,10 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
                   if (vm.showSideToast) vm.showSideToast('♻️ Board repaired: removed ' + droppedIds.length + ' duplicate card(s) found in saved data');
                 }
               }
+              ['todo', 'doing', 'done', 'archived', 'selfImproving'].forEach(function (col) {
+                if (!Array.isArray(data[col])) return;
+                data[col].forEach(normalizeStrictVerifierMode);
+              });
               vm.state = data;
 
               // Restore benchmark panel state (running flag + run-all queue/results)
@@ -485,6 +501,7 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
           autoPr: vm.prByDefault !== false,
           selfImproving: false,
           createTests: false,
+          strictVerifierMode: 'inherit',
           llmEndpointId: ''
         });
         vm.saveCards();
@@ -894,12 +911,15 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
 
           // When moving back to To Do from done/doing/archived, clear feedback,
           // verification, and agent logs — but preserve the plan (agentAnalysis).
+          // NB: agentAnalysis is intentionally NOT deleted here (the comment and the
+          // kanban-move-card test both require it preserved for previous-analysis
+          // display); an earlier revision deleted it, contradicting the comment and
+          // breaking the "preserves agentAnalysis" test.
           if (to.toLowerCase() === 'todo') {
             delete card._feedback;
             delete card._feedbackSent;
             delete card._verification;
             delete card._groundTruth;
-            delete card.agentAnalysis;
             delete card.agentLog;
           }
 
@@ -927,8 +947,12 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
             if (vm.streamingActive && vm.activeCardId === card.id) {
               vm.stopAgent(card);
             }
-            // Scroll to the card after moving it back to To Do
+            // Scroll to the card after moving it back to To Do. Guard against `document`
+            // being undefined so the same moveCard code can run in the dependency-free
+            // Node test harness (which evals this function without a DOM); in the browser
+            // the guard is a no-op and the scroll behaves exactly as before.
             $timeout(function () {
+              if (typeof document === 'undefined') return;
               var cardElement = document.querySelector('[data-card-id="' + card.id + '"]');
               if (cardElement) {
                 cardElement.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -957,8 +981,12 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
             if (card.filePath !== vm.selectedProject) {
               vm.activeCardId = null;
             }
-            // Scroll to the card after moving it back to To Do
+            // Scroll to the card after moving it back to To Do. Guard against `document`
+            // being undefined so the same drop-handler code can run in the dependency-free
+            // Node test harness (which evals this function without a DOM); in the browser
+            // the guard is a no-op and the scroll behaves exactly as before.
             $timeout(function () {
+              if (typeof document === 'undefined') return;
               var cardElement = document.querySelector('[data-card-id="' + card.id + '"]');
               if (cardElement) {
                 cardElement.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1112,6 +1140,7 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
             priority: card.priority || 'medium',
             attached: i === 0 ? angular.copy(card.attached || []) : [],
             selfImproving: false,
+            strictVerifierMode: 'inherit',
             llmEndpointId: card.llmEndpointId || ''
           });
         });
