@@ -88,7 +88,7 @@ partial class AgentController
 
     private async Task<string> CaptureTerminalOutputAsync(string command, string projectRoot, CancellationToken ct)
     {
-        _terminal.Start();
+        _terminal.StartForAutomation();
         var beforeLen = _terminal.ReadAll().Length;
         await _terminal.SendCommandAsync(command, projectRoot);
         var prevLen = beforeLen; var stableMs = 0;
@@ -616,7 +616,7 @@ partial class AgentController
         string? buildOutput = null;
         if (cmds.Count > 0)
         {
-            _terminal.Start();
+            _terminal.StartForAutomation();
             foreach (var cmd in cmds)
             {
                 await _terminal.SendCommandAsync(cmd, projectRoot);
@@ -752,7 +752,7 @@ partial class AgentController
 Output ONLY valid JSON (no markdown):
 {""decision"": ""done""|""command""|""ask_user"", ""summary"": ""brief"", ""command"": ""cmd if needed"", ""userQuestion"": ""question if needed""}
 done = build OK; command = run this to fix; ask_user = need input";
-        _terminal.Start();
+        _terminal.StartForAutomation();
         await EmitLog(emitSse, "info", $"Build check: {buildCmd}", ct: ct);
         var iteration = 0; const int maxIter = 5;
         while (iteration < maxIter)

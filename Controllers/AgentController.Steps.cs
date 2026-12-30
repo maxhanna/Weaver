@@ -54,7 +54,7 @@ partial class AgentController
                 switch (step.Type?.ToLowerInvariant())
                 {
                     case "edit": await ExecuteEditStep(runContext, step, projectRoot, result, editContentCache); break;
-                    case "command": if (!terminalStarted) { _terminal.Start(); terminalStarted = true; } await ExecuteCommandStep(step, projectRoot, result, emitSse, ct); break;
+                    case "command": if (!terminalStarted) { _terminal.StartForAutomation(); terminalStarted = true; } await ExecuteCommandStep(step, projectRoot, result, emitSse, ct); break;
                     case "rename": await ExecuteRenameStep(step, projectRoot, result); break;
                     case "read": await ExecuteReadStep(step, projectRoot, result); break;
                     case "list": await ExecuteListStep(step, projectRoot, result); break;

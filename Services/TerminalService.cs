@@ -27,7 +27,9 @@ public class TerminalService : IDisposable
     /// (e.g. the EADDRINUSE free-port re-run prepends `$env:PORT=N; ` for PowerShell).</summary>
     public string ShellName => _shellName;
 
-    public void Start(string? shell = null, string args = "/K")
+    // Hermetic by default: agent/automation callers must not inherit a user's PowerShell
+    // profile. The interactive terminal opts in via StartInteractive().
+    public void Start(string? shell = null, string args = "/K", bool loadProfile = false)
     {
         if (IsRunning) return;
         shell ??= OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/bash";
@@ -38,6 +40,12 @@ public class TerminalService : IDisposable
         // "/bin/bash: /K: No such file or directory" — killing every later command.
         if (!OperatingSystem.IsWindows() && args == "/K") args = "";
         _shellName = Path.GetFileNameWithoutExtension(shell).ToLowerInvariant();
+        // Agent commands must be hermetic: a user's PowerShell profile can print errors
+        // (or change aliases/encoding) that the failure detector then attributes to the
+        // command, so automation shells skip profiles. The interactive terminal keeps
+        // the user's profile.
+        if (!loadProfile && _shellName is "powershell" or "pwsh")
+            args = string.IsNullOrWhiteSpace(args) ? "-NoProfile" : $"{args} -NoProfile";
         var psi = new ProcessStartInfo
         {
             FileName = shell,
@@ -57,9 +65,17 @@ public class TerminalService : IDisposable
         _process.BeginErrorReadLine();
     }
 
+    /// <summary>Start the shell for agent/automation use: no user profile, so command
+    /// output is deterministic and a broken profile cannot fail otherwise-valid commands.</summary>
+    public void StartForAutomation() => Start(loadProfile: false);
+
+    /// <summary>Start the interactive terminal WITH the user's profile (aliases, prompt,
+    /// modules). Agent command paths must not use this.</summary>
+    public void StartInteractive() => Start(loadProfile: true);
+
     public async Task SendCommandAsync(string command, string? workingDirectory = null)
     {
-        if (!IsRunning) Start();
+        if (!IsRunning) StartForAutomation();
         await RequireApprovalAsync(command, workingDirectory);
         await WriteStdinAsync(command, workingDirectory);
     }

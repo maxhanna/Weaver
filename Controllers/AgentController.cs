@@ -371,7 +371,7 @@ public partial class AgentController : ControllerBase
         var commandResults = new List<object>();
         if (req.Commands != null && req.Commands.Count > 0)
         {
-            _terminal.Start();
+            _terminal.StartForAutomation();
             foreach (var cmd in req.Commands)
             {
                 try
