@@ -23,6 +23,8 @@ public class TerminalService : IDisposable
     private readonly StringBuilder _transcript = new();
     private readonly object _agentTranscriptLock = new();
     private readonly StringBuilder _agentTranscript = new();
+    private static readonly AsyncLocal<string?> _currentRunKey = new();
+    private static readonly AsyncLocal<string?> _currentCardId = new();
 
     public TerminalService(ConfigFileService configFile)
     {
@@ -45,11 +47,59 @@ public class TerminalService : IDisposable
     public string AgentShellName => _agent.ShellName;
     public string AgentLastOutput => _agent.LastOutput;
 
+    /// <summary>Run/card that owns agent commands started in the current async flow.</summary>
+    public static string? CurrentRunKey
+    {
+        get => _currentRunKey.Value;
+        private set => _currentRunKey.Value = value;
+    }
+
+    public static string? CurrentCardId
+    {
+        get => _currentCardId.Value;
+        private set => _currentCardId.Value = value;
+    }
+
     /// <summary>All agent command output from this session (bounded), for repair/diagnostics.</summary>
     public string AgentTranscript
     {
         get { lock (_agentTranscriptLock) return _agentTranscript.ToString(); }
     }
+
+    /// <summary>Currently running background agent processes (typically dev servers).</summary>
+    public IReadOnlyList<AgentCommandHandle> AgentBackgroundProcesses => _agent.BackgroundHandles;
+
+    /// <summary>
+    /// Mark the start of an agent run. A new run for the same card supersedes the previous
+    /// run's background processes (its dev servers), so repeated runs don't accumulate.
+    /// </summary>
+    public void BeginRun(string runKey, string? cardId)
+    {
+        CurrentRunKey = runKey;
+        CurrentCardId = cardId;
+        if (!string.IsNullOrWhiteSpace(cardId))
+            _agent.KillBackgroundForCard(cardId);
+    }
+
+    /// <summary>
+    /// Mark the end of an agent run. Failed/cancelled runs kill their background processes;
+    /// anonymous runs (no card to own them) are always cleaned up. A successful card run
+    /// leaves its server running until the next run for that card or an explicit stop.
+    /// </summary>
+    public void EndRun(string runKey, bool success)
+    {
+        var cardId = CurrentCardId;
+        if (!success || string.IsNullOrWhiteSpace(cardId))
+            _agent.KillBackgroundForRun(runKey);
+        if (string.Equals(CurrentRunKey, runKey, StringComparison.Ordinal))
+        {
+            CurrentRunKey = null;
+            CurrentCardId = null;
+        }
+    }
+
+    /// <summary>Stop background processes owned by a card (card stop/archive/delete).</summary>
+    public void KillAgentBackgroundForCard(string cardId) => _agent.KillBackgroundForCard(cardId);
 
     // ── Interactive-terminal compatibility surface (TerminalController + tests) ──
 
@@ -91,7 +141,19 @@ public class TerminalService : IDisposable
         TimeSpan? timeout = null)
     {
         AppendTranscript($"> {command}");
-        return await _agent.RunAsync(command, workingDirectory, ct, timeout);
+        return await _agent.RunAsync(
+            command, workingDirectory, ct, timeout, CurrentRunKey ?? "", CurrentCardId);
+    }
+
+    /// <summary>Start an agent command and return its live handle (interactive/build flows).</summary>
+    public async Task<AgentCommandHandle> StartAgentCommandAsync(
+        string command,
+        string? workingDirectory,
+        CancellationToken ct)
+    {
+        AppendTranscript($"> {command}");
+        return await _agent.StartAsync(
+            command, workingDirectory, ct, CurrentRunKey ?? "", CurrentCardId);
     }
 
     public Task WriteToAgentBackgroundAsync(string text) => _agent.WriteToLastBackgroundAsync(text);

@@ -740,58 +740,74 @@ Output ONLY valid JSON (no markdown):
 done = build OK; command = run this to fix; ask_user = need input";
         await EmitLog(emitSse, "info", $"Build check: {buildCmd}", ct: ct);
         var iteration = 0; const int maxIter = 5;
-        while (iteration < maxIter)
+        AgentCommandHandle? handle = null;
+        try
         {
-            iteration++;
-            // The terminal/build executor fails on transient blips too (a stale build daemon
-            // holding obj/bin, a NuGet feed that dropped for a second) — retry those ONCE
-            // before asking the LLM to diagnose what is usually a self-healing hiccup.
-            var fresh = await RunTerminalCommandWithRetryAsync(buildCmd, projectRoot, emitSse, ct);
-            var userPrompt = $"Build command: {buildCmd}\nOutput:\n```\n{fresh}\n```\nIteration: {iteration}/{maxIter}";
-            var (raw, err) = await CallLlmRawText(systemPrompt, userPrompt, emitSse, ct);
-            if (string.IsNullOrWhiteSpace(raw)) { await EmitLog(emitSse, "warn", $"Build check LLM failed: {err}", new { raw }, ct: ct); break; }
-            var decision = ParseBuildCheckResponse(raw);
-            if (decision == null) { await EmitLog(emitSse, "warn", "Could not parse build check response", new { raw, decision }, ct: ct); break; }
-            switch (decision.Decision)
+            while (iteration < maxIter)
             {
-                case "done": await EmitLog(emitSse, "success", $"Build OK: {decision.Summary}", new { raw, decision }, ct: ct); return true;
-                case "command":
-                    if (!string.IsNullOrWhiteSpace(decision.Command))
-                    {
-                        await EmitLog(emitSse, "info", $"Build fix: {decision.Command}", ct: ct);
-                        await _terminal.RunAgentCommandAsync(decision.Command, projectRoot, ct);
-                    }
-                    continue;
-                case "ask_user":
-                    await EmitLog(emitSse, "info", $"Build needs user input: {decision.Summary}", ct: ct);
-                    var userQuestion = !string.IsNullOrWhiteSpace(decision.UserQuestion)
-                        ? decision.UserQuestion
-                        : $"Build needs input: {decision.Summary}\n\nProvide the required input or type 'skip' to skip this build check:";
-                    var answer = await AskUserAsync(userQuestion, new List<QuestionField>
-                    {
-                        new() { Key = "buildResponse", Label = decision.Summary ?? "", Type = "text", DefaultValue = "" }
-                    }, ct, new { raw, decision });
-                    var userResponse = answer.GetValueOrDefault("buildResponse", "").Trim();
-                    if (!string.IsNullOrWhiteSpace(userResponse))
-                    {
-                        if (userResponse.Equals("skip", StringComparison.OrdinalIgnoreCase))
+                iteration++;
+                // Start the build command once and keep its handle: if it stops to ask a
+                // question, the user's answer is written to the SAME process's stdin.
+                handle ??= await _terminal.StartAgentCommandAsync(buildCmd, projectRoot, ct);
+                var fresh = await handle.WaitForOutputAsync(
+                    TimeSpan.FromMilliseconds(iteration == 1 ? 3000 : 1000), ct);
+                var userPrompt = $"Build command: {buildCmd}\nOutput:\n```\n{fresh}\n```\nIteration: {iteration}/{maxIter}";
+                var (raw, err) = await CallLlmRawText(systemPrompt, userPrompt, emitSse, ct);
+                if (string.IsNullOrWhiteSpace(raw)) { await EmitLog(emitSse, "warn", $"Build check LLM failed: {err}", new { raw }, ct: ct); break; }
+                var decision = ParseBuildCheckResponse(raw);
+                if (decision == null) { await EmitLog(emitSse, "warn", "Could not parse build check response", new { raw, decision }, ct: ct); break; }
+                switch (decision.Decision)
+                {
+                    case "done":
+                        await EmitLog(emitSse, "success", $"Build OK: {decision.Summary}", new { raw, decision }, ct: ct);
+                        return true;
+                    case "command":
+                        await handle.DisposeAsync();
+                        handle = null;
+                        if (!string.IsNullOrWhiteSpace(decision.Command))
                         {
-                            await EmitLog(emitSse, "warn", "User skipped build check.", ct: ct);
-                            return true;
+                            await EmitLog(emitSse, "info", $"Build fix: {decision.Command}", ct: ct);
+                            await _terminal.RunAgentCommandAsync(decision.Command, projectRoot, ct);
                         }
-                        // Best-effort: if the build command is still running as a
-                        // background process, feed the answer to its stdin.
-                        await _terminal.WriteToAgentBackgroundAsync(userResponse);
-                        await Task.Delay(1000);
                         continue;
-                    }
-                    return false;
-                default: return false;
+                    case "ask_user":
+                        await EmitLog(emitSse, "info", $"Build needs user input: {decision.Summary}", ct: ct);
+                        var userQuestion = !string.IsNullOrWhiteSpace(decision.UserQuestion)
+                            ? decision.UserQuestion
+                            : $"Build needs input: {decision.Summary}\n\nProvide the required input or type 'skip' to skip this build check:";
+                        var answer = await AskUserAsync(userQuestion, new List<QuestionField>
+                        {
+                            new() { Key = "buildResponse", Label = decision.Summary ?? "", Type = "text", DefaultValue = "" }
+                        }, ct, new { raw, decision });
+                        var userResponse = answer.GetValueOrDefault("buildResponse", "").Trim();
+                        if (!string.IsNullOrWhiteSpace(userResponse))
+                        {
+                            if (userResponse.Equals("skip", StringComparison.OrdinalIgnoreCase))
+                            {
+                                await EmitLog(emitSse, "warn", "User skipped build check.", ct: ct);
+                                return true;
+                            }
+                            if (handle == null || !handle.IsRunning)
+                            {
+                                await EmitLog(emitSse, "warn", "Build command is no longer running; cannot deliver input.", ct: ct);
+                                return false;
+                            }
+                            await handle.WriteAsync(userResponse);
+                            continue;
+                        }
+                        return false;
+                    default: return false;
+                }
             }
+            await EmitLog(emitSse, "warn", $"Build check inconclusive after {maxIter} iterations", ct: ct);
+            return false;
         }
-        await EmitLog(emitSse, "warn", $"Build check inconclusive after {maxIter} iterations", ct: ct);
-        return false;
+        finally
+        {
+            if (handle != null) await handle.DisposeAsync();
+        }
     }
+
     private static BuildCheckDecision? ParseBuildCheckResponse(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;

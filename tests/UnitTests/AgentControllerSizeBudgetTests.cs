@@ -25,9 +25,10 @@ public class AgentControllerSizeBudgetTests
     // extraction — do not split a partial just to buy budget here.
     // Lowered 28402 -> 28381 after the terminal session split moved agent command
     // execution out of the controller's shared-shell plumbing into AgentTerminalSession
-    // (per-command hermetic processes). (The earlier 28399 -> 28402 raise was the
-    // ILlmClient transport seam, which lets tests inject a fake transport.)
-    private const int BaselineLines = 28381;
+    // (per-command hermetic processes). Raised 28381 -> 28405 for run/card-owned
+    // background-process lifecycle (BeginRun/EndRun) and the interactive build-check
+    // handle flow; the generic output-wait helper lives in AgentCommandHandle, not here.
+    private const int BaselineLines = 28405;
 
     private static string FindRepoRoot()
     {

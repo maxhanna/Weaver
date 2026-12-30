@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Weaver.Services;
 using Xunit;
 
@@ -25,6 +26,35 @@ public class TerminalSessionIsolationTests : IDisposable
 
     private static string Echo(string text) =>
         OperatingSystem.IsWindows() ? $"Write-Output '{text}'" : $"echo '{text}'";
+
+    private static string NodeServerCommand =>
+        "node -e \"console.log('listening on server'); setInterval(() => {}, 1000)\"";
+
+    private static bool WaitForExit(int pid, int timeoutMs)
+    {
+        try { return Process.GetProcessById(pid).WaitForExit(timeoutMs); }
+        catch { return true; }
+    }
+
+    private static async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition()) return true;
+            await Task.Delay(100);
+        }
+        return condition();
+    }
+
+    private TerminalService NewTerminal()
+    {
+        var db = new DatabaseService(
+            Path.Combine(_base, "weaver.db"),
+            _base,
+            Path.Combine(_base, "weaverconfig.json"));
+        return new TerminalService(new ConfigFileService(db));
+    }
 
     [Fact]
     public async Task AgentRunner_Echo_ReturnsOutputAndExitCode()
@@ -74,6 +104,93 @@ public class TerminalSessionIsolationTests : IDisposable
         {
             Environment.SetEnvironmentVariable(name, null);
         }
+    }
+
+    [Fact]
+    public async Task AgentRunner_InteractiveHandle_WritesStdinToRunningProcess()
+    {
+        using var session = new AgentTerminalSession((_, _) => Task.CompletedTask);
+        var command = OperatingSystem.IsWindows()
+            ? "Write-Output 'ready'; $line = [Console]::ReadLine(); Write-Output \"got:$line\""
+            : "echo ready; read line; echo got:$line";
+
+        var handle = await session.StartAsync(command, null, CancellationToken.None);
+        try
+        {
+            Assert.True(await WaitUntilAsync(() => handle.Output.Contains("ready"), TimeSpan.FromSeconds(10)),
+                "command should print its prompt");
+            await handle.WriteAsync("hello");
+            var result = await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Contains("got:hello", result.Output);
+            Assert.Equal(0, result.ExitCode);
+        }
+        finally
+        {
+            await handle.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task TerminalService_FailedRun_KillsOwnedBackgroundProcess()
+    {
+        using var terminal = NewTerminal();
+        terminal.BeginRun("run-fail", "card-a");
+
+        var result = await terminal.RunAgentCommandAsync(NodeServerCommand, null, CancellationToken.None);
+        Assert.True(result.IsBackground, result.Output);
+        var pid = result.ProcessId!.Value;
+
+        terminal.EndRun("run-fail", success: false);
+
+        Assert.True(WaitForExit(pid, 5000), "failed run must kill its background server");
+    }
+
+    [Fact]
+    public async Task TerminalService_SuccessfulCardRun_LeavesServerUntilExplicitStop()
+    {
+        using var terminal = NewTerminal();
+        terminal.BeginRun("run-ok", "card-b");
+
+        var result = await terminal.RunAgentCommandAsync(NodeServerCommand, null, CancellationToken.None);
+        Assert.True(result.IsBackground, result.Output);
+        var pid = result.ProcessId!.Value;
+
+        terminal.EndRun("run-ok", success: true);
+        Assert.False(WaitForExit(pid, 500), "successful card run should leave its server running");
+
+        terminal.KillAgentBackgroundForCard("card-b");
+        Assert.True(WaitForExit(pid, 5000), "explicit card stop must kill the server");
+    }
+
+    [Fact]
+    public async Task TerminalService_NewRunSameCard_SupersedesPreviousServer()
+    {
+        using var terminal = NewTerminal();
+        terminal.BeginRun("run-1", "card-c");
+        var first = await terminal.RunAgentCommandAsync(NodeServerCommand, null, CancellationToken.None);
+        Assert.True(first.IsBackground, first.Output);
+        var pid = first.ProcessId!.Value;
+
+        terminal.BeginRun("run-2", "card-c");
+
+        Assert.True(WaitForExit(pid, 5000), "a new run for the same card must supersede the old server");
+        terminal.EndRun("run-2", success: false);
+    }
+
+    [Fact]
+    public async Task TerminalService_SuccessfulAnonymousRun_CleansUpBackground()
+    {
+        using var terminal = NewTerminal();
+        terminal.BeginRun("anon-1", null);
+
+        var result = await terminal.RunAgentCommandAsync(NodeServerCommand, null, CancellationToken.None);
+        Assert.True(result.IsBackground, result.Output);
+        var pid = result.ProcessId!.Value;
+
+        terminal.EndRun("anon-1", success: true);
+
+        Assert.True(WaitForExit(pid, 5000), "anonymous runs have no owner; clean up their servers");
     }
 
     [Fact]

@@ -36,10 +36,10 @@ The two surfaces share only:
 
 ### Agent command execution
 
-`AgentTerminalSession.RunAsync`:
+`AgentTerminalSession.StartAsync` spawns `powershell.exe -NoProfile -NonInteractive
+-EncodedCommand …` on Windows or `/bin/bash -c …` elsewhere and returns an
+`AgentCommandHandle`. `RunAsync` is the one-shot wrapper around it:
 
-- spawns `powershell.exe -NoProfile -NonInteractive -EncodedCommand …` on Windows or
-  `/bin/bash -c …` elsewhere;
 - sets an explicit working directory and applies `EnvironmentOverrides` (a `null` value
   removes the variable);
 - captures stdout/stderr, streams it to the UI transcript, and returns an
@@ -54,6 +54,26 @@ backgrounded server), not a marker echoed through a shared shell. The old marker
 output-stabilization polling in `RunMarkerCommandWithRetryAsync` /
 `CaptureTerminalOutputAsync` are gone.
 
+### Interactive handles and process ownership
+
+`AgentCommandHandle` is the live process primitive:
+
+- `Output` is a live snapshot; `WaitForOutputAsync` waits for exit or settled output.
+- `WriteAsync` writes to the process's stdin, so a build command that stops to ask
+  `Overwrite? (y/n)` can receive the user's answer. `RunSmartBuildCheck` uses this:
+  it starts the build command once, keeps the handle across LLM decisions, and writes
+  the `ask_user` answer to the same process.
+- `Kill`, `Completion`, and `DisposeAsync` make process lifetime explicit.
+
+Every handle is tagged with its `RunKey` and `CardId`. `TerminalService.BeginRun` /
+`EndRun` apply the ownership policy:
+
+- **Cancel/failure** kills the run's background processes.
+- **A new run for the same card** supersedes the previous run's background processes.
+- **A successful card run** leaves its server running until the next run for that card or
+  an explicit stop (`KillAgentBackgroundForCard`).
+- **Anonymous runs** are always cleaned up, since no card owns them.
+
 ### Compatibility surface
 
 `TerminalService` keeps the interactive API (`Start`, `StartInteractive`, `SendCommandAsync`,
@@ -61,19 +81,25 @@ output-stabilization polling in `RunMarkerCommandWithRetryAsync` /
 existing callers. Agent code uses:
 
 - `RunAgentCommandAsync(command, cwd, ct, timeout?)`
+- `StartAgentCommandAsync(command, cwd, ct)` for interactive handles
 - `AgentLastOutput` / `AgentTranscript`
 - `AgentShellName`
 - `AgentEnvironment`
-- `WriteToAgentBackgroundAsync` (best-effort stdin for a backgrounded command)
+- `AgentBackgroundProcesses` / `KillAgentBackgroundForCard`
 
 ## Tests
 
-`TerminalSessionIsolationTests` locks the split:
+`TerminalSessionIsolationTests` locks the split and the lifecycle:
 
 - hermetic echo returns output and exit code;
 - environment overrides apply and can remove inherited variables;
 - agent and interactive buffers are isolated;
-- the UI transcript tees both.
+- the UI transcript tees both;
+- an interactive handle receives stdin and completes;
+- failed runs kill their background server;
+- successful card runs leave the server until explicit stop;
+- a new run for the same card supersedes the old server;
+- anonymous runs clean up their background processes.
 
 The existing pipeline suites (`ToolSelectionEvalTests`,
 `WebTaskInterleavedPipelineIntegrationTests`, server-start recovery tests) exercise the
@@ -81,10 +107,8 @@ per-command runner end-to-end, including EADDRINUSE/missing-PORT recovery.
 
 ## Known limits / future work
 
-- Agent background processes live until app shutdown (or are killed out-of-band by port in
-  tests). A future change can associate them with a card/run and clean them up on stop.
-- `RunSmartBuildCheck`'s `ask_user` path can only write to a still-running background
-  process; a command that exits before the user answers cannot receive stdin. A future
-  interactive-command handle could cover that case.
-- The agent surface is one `AgentTerminalSession` per app. If per-run isolation of
-  background processes becomes necessary, the manager can key sessions by card/run.
+- The agent surface is one `AgentTerminalSession` per app; ownership is metadata on each
+  handle, not a separate session object per run. If stronger isolation is needed (for
+  example, per-run environment overrides), the manager can key sessions by card/run.
+- There is no UI yet for listing/killing background servers; the registry
+  (`AgentBackgroundProcesses`, `KillAgentBackgroundForCard`) is available for one.

@@ -1495,14 +1495,22 @@ partial class AgentController
     {
         var runContext = new AgentRunContext();
         var runKey = !string.IsNullOrWhiteSpace(cardId) ? "card:" + cardId : "anon:" + Guid.NewGuid().ToString("N");
+        _terminal.BeginRun(runKey, cardId);
         _executingCards[runKey] = DateTime.UtcNow.Ticks;
         AbortAllInFlightSuggestions("a card started executing");
         try
         {
-            return await OrchestrateCore(runContext, prompt, projectRoot, emitSse, ct, attachedFiles, skipContextReview,
+            var result = await OrchestrateCore(runContext, prompt, projectRoot, emitSse, ct, attachedFiles, skipContextReview,
                 steeringContext, skipQualityCheck, existingPlan, completedStepIndices, cardId, createTests, buildCommands,
                 strictVerifier: strictVerifier,
                 webResults: webResults);
+            _terminal.EndRun(runKey, result.complete);
+            return result;
+        }
+        catch
+        {
+            _terminal.EndRun(runKey, false);
+            throw;
         }
         finally
         {
