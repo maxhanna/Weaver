@@ -23,7 +23,12 @@ public class AgentControllerSizeBudgetTests
     // are orchestration with a single caller; further extraction would add indirection
     // without changing state ownership. The ratchet exists to stop GROWTH, not to drive
     // extraction — do not split a partial just to buy budget here.
-    private const int BaselineLines = 28399;
+    // Raised 28399 -> 28402 for the ILlmClient transport seam (optional constructor
+    // parameter + backing field + assignment), which lets tests inject a fake transport
+    // instead of standing up an HTTP handler. The same change removed the redundant
+    // OrchestrateCore Reset() (-1), so the net growth is the 3-line seam. Reviewed as a
+    // deliberate DI-seam addition, not incidental controller growth.
+    private const int BaselineLines = 28402;
 
     private static string FindRepoRoot()
     {

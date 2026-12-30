@@ -1519,7 +1519,6 @@ partial class AgentController
         bool? strictVerifier = null,
         List<Dictionary<string, object?>>? webResults = null)
     {
-        runContext.Reset();
         var connectivityTask = CheckLlmConnectivity(runContext, projectRoot, emitSse, ct);
 
         // Surface the up-front dump-vs-build classification on the card (a "dump" badge) so a

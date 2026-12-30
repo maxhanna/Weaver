@@ -112,14 +112,18 @@
                 title="Auto-create tests for the code changes">
                 <input type="checkbox" ng-model="card.createTests" ng-change="vm.saveCardText(card)" /> TEST
               </label>
-              <!-- STRICT verifier (hard-gate): tri-state backend (null=legacy, true=strict,
-                   false=relaxed), surfaced here as a binary checkbox. Checked = strict (a
-                   deterministic finding ends the run FAILED immediately); unchecked = null
-                   (legacy — LLM verifier + repair loop still run). The 'relaxed' (false) state
-                   is only reachable via the project default or API, by design. -->
+              <!-- Verifier mode (tri-state end-to-end): Default inherits the project setting;
+                   Strict makes deterministic checks (binding/CSS/rename/OS-output/compile)
+                   terminal — a failed check ends the run FAILED immediately instead of
+                   triggering the 3x replan repair loop; Relaxed records deterministic findings
+                   without blocking. Legacy cards are normalized to a mode on load. -->
               <label class="pr-toggle" ng-if="!card._fromSuggestion" ng-click="$event.stopPropagation()"
-                title="Strict verifier: deterministic checks (binding/CSS/rename/OS-output/compile) are terminal — a failed check ends the run immediately instead of triggering the 3x replan repair loop. Checked = strict, unchecked = legacy.">
-                <input type="checkbox" ng-model="card.strictVerifier" ng-change="vm.saveCardText(card)" /> STRICT
+                title="Verifier mode for this card. Default inherits the project setting. Strict: a deterministic finding ends the run immediately. Relaxed: deterministic findings are recorded but never block.">
+                <select ng-model="card.strictVerifierMode" ng-change="vm.saveCardText(card)">
+                  <option value="inherit">VERIFY: DEFAULT</option>
+                  <option value="strict">VERIFY: STRICT</option>
+                  <option value="relaxed">VERIFY: RELAXED</option>
+                </select>
               </label>
             </div>
           </div>

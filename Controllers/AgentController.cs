@@ -39,7 +39,9 @@ public partial class AgentController : ControllerBase
     private readonly PushNotificationService _push;
     private readonly DatabaseService _db;
     private readonly AiServerDiscoveryService _aiDiscovery;
-    private ILlmClient LlmTransport => new LlmClient(
+    // Optional transport seam: null builds the default LlmClient; tests can inject a fake.
+    private ILlmClient? _llmClient;
+    private ILlmClient LlmTransport => _llmClient ?? new LlmClient(
         _clientFactory,
         LoadConfigAsync,
         () => _infiniteTimeout,
@@ -117,7 +119,8 @@ public partial class AgentController : ControllerBase
         IContentEditHeuristic? contentEditHeuristics = null,
         IFormattingEditHeuristic? formattingEditHeuristics = null,
         IStructureEditHeuristic? structureEditHeuristics = null,
-        IAnchorEditHeuristic? anchorEditHeuristics = null)
+        IAnchorEditHeuristic? anchorEditHeuristics = null,
+        ILlmClient? llmClient = null)
     {
         _clientFactory = cf; _config = config; _env = env; _terminal = terminal;
         _fileHints = fileHints; _configFile = configFile; _emailService = emailService;
@@ -127,6 +130,7 @@ public partial class AgentController : ControllerBase
         _formattingEditHeuristics = formattingEditHeuristics;
         _structureEditHeuristics = structureEditHeuristics;
         _anchorEditHeuristics = anchorEditHeuristics;
+        _llmClient = llmClient;
         // Wire the per-endpoint stream-health tracker to SQLite so badges reflect
         // reliability across app restarts, not just the current session. The static
         // hooks capture this controller's DatabaseService (same singleton in DI).

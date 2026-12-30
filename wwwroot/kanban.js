@@ -17,6 +17,18 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
     return { todo: [], doing: [], done: [], archived: [], selfImproving: [] };
   }
 
+  // StrictVerifier is tri-state end-to-end: 'inherit' (use the project default),
+  // 'strict' (deterministic findings are terminal) or 'relaxed' (deterministic findings
+  // are recorded but never block). Legacy cards stored a boolean `strictVerifier` where
+  // false meant "inherit" — the old checkbox sent null when unchecked — so map it forward
+  // once here and let the per-card select always have a concrete value.
+  function normalizeStrictVerifierMode(card) {
+    if (!card || typeof card !== 'object') return;
+    var m = card.strictVerifierMode;
+    if (m === 'inherit' || m === 'strict' || m === 'relaxed') return;
+    card.strictVerifierMode = card.strictVerifier === true ? 'strict' : 'inherit';
+  }
+
   var _cardsCache = {};
   var _cardsVersion = 0;
   var _saveCardTextTimer = null;
@@ -316,6 +328,10 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
                   if (vm.showSideToast) vm.showSideToast('♻️ Board repaired: removed ' + droppedIds.length + ' duplicate card(s) found in saved data');
                 }
               }
+              ['todo', 'doing', 'done', 'archived', 'selfImproving'].forEach(function (col) {
+                if (!Array.isArray(data[col])) return;
+                data[col].forEach(normalizeStrictVerifierMode);
+              });
               vm.state = data;
 
               // Restore benchmark panel state (running flag + run-all queue/results)
@@ -485,7 +501,7 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
           autoPr: vm.prByDefault !== false,
           selfImproving: false,
           createTests: false,
-          strictVerifier: false,
+          strictVerifierMode: 'inherit',
           llmEndpointId: ''
         });
         vm.saveCards();
@@ -1124,6 +1140,7 @@ angular.module('kanbanApp').factory('KanbanMixin', function ($window, $timeout, 
             priority: card.priority || 'medium',
             attached: i === 0 ? angular.copy(card.attached || []) : [],
             selfImproving: false,
+            strictVerifierMode: 'inherit',
             llmEndpointId: card.llmEndpointId || ''
           });
         });
