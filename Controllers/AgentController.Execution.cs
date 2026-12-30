@@ -746,7 +746,6 @@ partial class AgentController
                 if (!string.IsNullOrWhiteSpace(cmd))
                 {
                     await EmitLog(emitSse, "info", $"Command: {cmd}", ct: ct);
-                    _terminal.StartForAutomation();
                     var cs = new AgentStep { Index = 0, Type = "command", Command = cmd, Description = cmd };
                     var prevCount = allResults.Count;
                     var cr = await ExecuteSteps(runContext, new List<AgentStep> { cs }, projectRoot, stepIndex, emitSse, ct);
@@ -1238,7 +1237,6 @@ partial class AgentController
             if (!gitCmd.StartsWith("git ", StringComparison.OrdinalIgnoreCase)) gitCmd = "git " + gitCmd;
         }
         await EmitLog(emitSse, "info", $"Git: {gitCmd}", ct: ct);
-        _terminal.StartForAutomation();
         var gs = new AgentStep { Index = 0, Type = "command", Command = gitCmd, Description = gitCmd };
         var gr = await ExecuteSteps(new AgentRunContext(), new List<AgentStep> { gs }, projectRoot, stepIndex, emitSse, ct);
         stepIndex += gr.Count; allResults.AddRange(gr);
@@ -1258,7 +1256,6 @@ partial class AgentController
                 : $"nc -zv -w 2 {uri.Host} {uri.Port} 2>&1";
         }
         await EmitLog(emitSse, "info", $"Ping: {pingCmd}", ct: ct);
-        _terminal.StartForAutomation();
         var cs = new AgentStep { Index = 0, Type = "command", Command = pingCmd, Description = pingCmd };
         var cr = await ExecuteSteps(new AgentRunContext(), new List<AgentStep> { cs }, projectRoot, stepIndex, emitSse, ct);
         stepIndex += cr.Count; allResults.AddRange(cr);
@@ -1270,7 +1267,6 @@ partial class AgentController
     {
         var installCmd = UnwrapWrappingQuotes(changeDesc);
         await EmitLog(emitSse, "info", $"Package install: {installCmd}", ct: ct);
-        _terminal.StartForAutomation();
         var cs = new AgentStep { Index = 0, Type = "command", Command = installCmd, Description = installCmd };
         var cr = await ExecuteSteps(new AgentRunContext(), new List<AgentStep> { cs }, projectRoot, stepIndex, emitSse, ct);
         stepIndex += cr.Count; allResults.AddRange(cr);

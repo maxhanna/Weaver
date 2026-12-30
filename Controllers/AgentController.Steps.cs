@@ -31,7 +31,6 @@ partial class AgentController
         CancellationToken ct = default)
     {
         var results = new List<object>();
-        var terminalStarted = false;
         var editContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var step in steps)
         {
@@ -54,7 +53,7 @@ partial class AgentController
                 switch (step.Type?.ToLowerInvariant())
                 {
                     case "edit": await ExecuteEditStep(runContext, step, projectRoot, result, editContentCache); break;
-                    case "command": if (!terminalStarted) { _terminal.StartForAutomation(); terminalStarted = true; } await ExecuteCommandStep(step, projectRoot, result, emitSse, ct); break;
+                    case "command": await ExecuteCommandStep(step, projectRoot, result, emitSse, ct); break;
                     case "rename": await ExecuteRenameStep(step, projectRoot, result); break;
                     case "read": await ExecuteReadStep(step, projectRoot, result); break;
                     case "list": await ExecuteListStep(step, projectRoot, result); break;

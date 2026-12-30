@@ -60,16 +60,11 @@ partial class AgentController
     {
         async Task<string> RunOnce()
         {
-            var beforeLen = _terminal.ReadAll().Length;
-            await _terminal.SendCommandAsync(command, projectRoot);
-            var marker = "__DONE_" + Guid.NewGuid().ToString("N") + "__";
-            await _terminal.WriteStdinAsync("echo '" + marker + "'");
-            var timeout2 = DateTime.UtcNow.AddMinutes(waitMinutes);
-            while (!ct.IsCancellationRequested && DateTime.UtcNow < timeout2)
-            { await Task.Delay(500); if (_terminal.ReadAll().Contains(marker)) break; }
-            var fullOut = _terminal.ReadAll();
-            var freshOut = beforeLen < fullOut.Length ? fullOut[beforeLen..] : "";
-            return string.Join("\n", (freshOut ?? "").Split('\n').Where(l => !l.Contains("__DONE_")));
+            // Each command runs in its own hermetic process, so completion is the process
+            // exit (or a backgrounded server), not a marker echoed through a shared shell.
+            var result = await _terminal.RunAgentCommandAsync(
+                command, projectRoot, ct, TimeSpan.FromMinutes(waitMinutes));
+            return result.Output;
         }
 
         var fresh = await RunOnce();
@@ -88,19 +83,10 @@ partial class AgentController
 
     private async Task<string> CaptureTerminalOutputAsync(string command, string projectRoot, CancellationToken ct)
     {
-        _terminal.StartForAutomation();
-        var beforeLen = _terminal.ReadAll().Length;
-        await _terminal.SendCommandAsync(command, projectRoot);
-        var prevLen = beforeLen; var stableMs = 0;
-        for (var i = 0; i < 40; i++)
-        {
-            await Task.Delay(500, ct);
-            var curLen = _terminal.ReadAll().Length;
-            if (curLen == prevLen) { stableMs += 500; if (stableMs >= 3000) break; }
-            else { stableMs = 0; prevLen = curLen; }
-        }
-        var fullOutput = _terminal.ReadAll();
-        return beforeLen >= 0 && beforeLen < fullOutput.Length ? fullOutput[beforeLen..] : "";
+        // Hermetic per-command execution: no shared-shell output offsets or stabilization
+        // polling — the runner returns when the process exits or a server backgrounds.
+        var result = await _terminal.RunAgentCommandAsync(command, projectRoot, ct);
+        return result.Output;
     }
 
     private async Task ExecuteCommandStep(AgentStep step, string projectRoot, Dictionary<string, object?> result,
@@ -194,7 +180,7 @@ partial class AgentController
         {
             var p = ServerLauncherService.FindFreePort();
             freePort = p;
-            return InjectPortIntoCommand(command, p, busyPort.Value, _terminal.ShellName);
+            return InjectPortIntoCommand(command, p, busyPort.Value, _terminal.AgentShellName);
         }
         var missing = ExtractMissingIdentifier(output);
         if (string.Equals(missing, "PORT", StringComparison.Ordinal) &&
@@ -220,7 +206,7 @@ partial class AgentController
             if (!string.IsNullOrWhiteSpace(scriptDir) &&
                 System.IO.File.Exists(Path.Combine(scriptDir, "package.json")))
             {
-                var shell = _terminal.ShellName.ToLowerInvariant();
+                var shell = _terminal.AgentShellName.ToLowerInvariant();
                 var isPs = shell is "powershell" or "pwsh" or "cmd" or "cmd.exe";
                 var cdPart = isPs
                     ? $"Set-Location -LiteralPath \"{scriptDir}\"; "
@@ -248,7 +234,7 @@ partial class AgentController
             var scriptDir = Path.GetDirectoryName(pyScript);
             if (!string.IsNullOrWhiteSpace(scriptDir))
             {
-                var shell = _terminal.ShellName.ToLowerInvariant();
+                var shell = _terminal.AgentShellName.ToLowerInvariant();
                 var isPs = shell is "powershell" or "pwsh" or "cmd" or "cmd.exe";
                 var cdPart = isPs
                     ? $"Set-Location -LiteralPath \"{scriptDir}\"; "
@@ -616,13 +602,13 @@ partial class AgentController
         string? buildOutput = null;
         if (cmds.Count > 0)
         {
-            _terminal.StartForAutomation();
+            var outputs = new List<string>();
             foreach (var cmd in cmds)
             {
-                await _terminal.SendCommandAsync(cmd, projectRoot);
-                await Task.Delay(3000);
+                var r = await _terminal.RunAgentCommandAsync(cmd, projectRoot, ct);
+                outputs.Add(r.Output);
             }
-            buildOutput = _terminal.ReadAll();
+            buildOutput = string.Join("\n", outputs);
         }
         var resultSteps = new List<object>();
         await RunRepairPlan(projectRoot, emitSse, ct, prompt, buildOutput ?? "", resultSteps);
@@ -752,7 +738,6 @@ partial class AgentController
 Output ONLY valid JSON (no markdown):
 {""decision"": ""done""|""command""|""ask_user"", ""summary"": ""brief"", ""command"": ""cmd if needed"", ""userQuestion"": ""question if needed""}
 done = build OK; command = run this to fix; ask_user = need input";
-        _terminal.StartForAutomation();
         await EmitLog(emitSse, "info", $"Build check: {buildCmd}", ct: ct);
         var iteration = 0; const int maxIter = 5;
         while (iteration < maxIter)
@@ -774,8 +759,7 @@ done = build OK; command = run this to fix; ask_user = need input";
                     if (!string.IsNullOrWhiteSpace(decision.Command))
                     {
                         await EmitLog(emitSse, "info", $"Build fix: {decision.Command}", ct: ct);
-                        await _terminal.SendCommandAsync(decision.Command, projectRoot);
-                        await Task.Delay(2000);
+                        await _terminal.RunAgentCommandAsync(decision.Command, projectRoot, ct);
                     }
                     continue;
                 case "ask_user":
@@ -795,7 +779,9 @@ done = build OK; command = run this to fix; ask_user = need input";
                             await EmitLog(emitSse, "warn", "User skipped build check.", ct: ct);
                             return true;
                         }
-                        await _terminal.WriteStdinAsync(userResponse);
+                        // Best-effort: if the build command is still running as a
+                        // background process, feed the answer to its stdin.
+                        await _terminal.WriteToAgentBackgroundAsync(userResponse);
                         await Task.Delay(1000);
                         continue;
                     }

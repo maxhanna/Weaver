@@ -163,7 +163,9 @@ public class TerminalController : ControllerBase
     [HttpGet("output")]
     public IActionResult Output([FromQuery] int lines = 200)
     {
-        return Ok(new { output = _terminal.ReadLastLines(lines) });
+        // Combined transcript: the interactive shell plus agent command activity, so the
+        // terminal panel shows what the agent runs even though execution is isolated.
+        return Ok(new { output = _terminal.ReadTranscriptLastLines(lines) });
     }
 
     private static string DetectPackageManager(string? projectPath)

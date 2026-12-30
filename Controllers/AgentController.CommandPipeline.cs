@@ -40,7 +40,6 @@ partial class AgentController
             return (steps, fastPlan);
         }
         await EmitLog(emitSse, "info", "CommandExecution (agentic): LLM has terminal control", ct: ct);
-        _terminal.StartForAutomation();
         var isWindows = OperatingSystem.IsWindows();
         var shellName = isWindows ? "PowerShell" : "Bash";
         var desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
